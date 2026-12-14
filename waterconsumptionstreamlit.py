@@ -11,6 +11,7 @@ from sklearn.linear_model import LinearRegression
 from sklearn.metrics import r2_score, mean_squared_error
 from datetime import datetime
 import random
+import os
 
 # --- Joypy: import if available ---
 try:
@@ -36,8 +37,8 @@ st.markdown("""
         h1, h2, h3, h4 {
             color: #e0f7fa !important;
         }
-        .metric-label, .metric-value {
-            color: #004d57 !important;
+        [data-testid="stMetricLabel"], [data-testid="stMetricValue"] {
+            color: #e0f7fa !important;
         }
     </style>
 """, unsafe_allow_html=True)
@@ -48,16 +49,51 @@ st.title("🌊 Water Consumption Dashboard")
 
 st.sidebar.title("Upload Data 🌊")
 uploaded_file = st.sidebar.file_uploader("Upload CSV", type="csv")
+use_sample = st.sidebar.checkbox("Use sample data", value=uploaded_file is None,
+                                 help="Explore the dashboard with the bundled sample_data.csv")
+
+SAMPLE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_data.csv")
+data_source = uploaded_file if uploaded_file is not None else (SAMPLE_PATH if use_sample and os.path.exists(SAMPLE_PATH) else None)
+
+
+def ridgeline(data, by, column):
+    """Ridgeline (joy) plot drawn with matplotlib, so it works on any library version."""
+    groups = [(k, g[column].dropna().to_numpy()) for k, g in data.groupby(by)]
+    groups = [(k, v) for k, v in groups if len(v) > 1 and np.ptp(v) > 0]
+    fig, ax = plt.subplots(figsize=(12, 8))
+    if not groups:
+        ax.text(0.5, 0.5, "Not enough data for a ridgeline plot", ha="center", va="center")
+        ax.axis("off")
+        return fig
+    lo = min(v.min() for _, v in groups)
+    hi = max(v.max() for _, v in groups)
+    xs = np.linspace(lo, hi, 300)
+    cmap = plt.cm.Blues
+    for i, (k, v) in enumerate(groups):
+        bw = 1.06 * v.std() * len(v) ** (-1 / 5) or 1.0
+        dens = np.exp(-0.5 * ((xs[:, None] - v[None, :]) / bw) ** 2).sum(axis=1)
+        dens = dens / dens.max() * 0.9
+        base = -i
+        ax.fill_between(xs, base, base + dens, color=cmap(0.35 + 0.6 * i / max(len(groups) - 1, 1)), alpha=0.85, zorder=len(groups) - i)
+        ax.plot(xs, base + dens, color="white", lw=1, zorder=len(groups) - i)
+    ax.set_yticks([-i for i in range(len(groups))])
+    ax.set_yticklabels([str(k) for k, _ in groups])
+    ax.set_ylabel(by.capitalize())
+    ax.grid(False)
+    return fig
+
 
 #---- MAIN DASHBOARD LOGIC ----#
-if uploaded_file is not None:
-    df = pd.read_csv(uploaded_file)
+if data_source is not None:
+    df = pd.read_csv(data_source)
     orig_shape = df.shape
     # Robust date + month parse
+    has_date = False
     if 'date' in df.columns:
         try:
             df['date'] = pd.to_datetime(df['date'])
             df['month'] = df['date'].dt.month
+            has_date = True
         except Exception as e:
             st.warning("Could not parse 'date': " + str(e))
             df['month'] = 1
@@ -68,26 +104,31 @@ if uploaded_file is not None:
     if 'region' not in df.columns or 'consumption_liters' not in df.columns:
         st.error("Your CSV must have columns named 'region' and 'consumption_liters'.")
     else:
+        df['consumption_liters'] = pd.to_numeric(df['consumption_liters'], errors='coerce')
         df_cleaned = df.dropna(subset=['region', 'consumption_liters']).copy()
+        df_cleaned['region'] = df_cleaned['region'].astype(str)
         rows_removed = orig_shape[0] - df_cleaned.shape[0]
-        st.markdown('<div class="block-container">', unsafe_allow_html=True)
         # Fun summary
         col1, col2, col3 = st.columns(3)
         col1.metric("Total Data Points 🌊", df_cleaned.shape[0])
         col2.metric("Unique Regions 📍", df_cleaned['region'].nunique())
         col3.metric("Rows Cleaned 🧼", rows_removed)
-        st.markdown('</div>', unsafe_allow_html=True)
 
-        st.markdown('<div class="block-container">', unsafe_allow_html=True)
         # Ridgeline plot
         st.subheader("🪼 Consumption by Month")
+        fig = None
         if joypy_imported:
-            fig, ax = joypy.joyplot(df_cleaned, by="month", column="consumption_liters",
-                                    colormap=plt.cm.Blues, fade=True, figsize=(12,8))
-            plt.xlabel("Consumption (Liters)")
-            st.pyplot(fig)
-        else:
-            st.warning("joypy not installed - run 'pip install joypy' for ridgeline plots.")
+            try:
+                fig, ax = joypy.joyplot(df_cleaned, by="month", column="consumption_liters",
+                                        colormap=plt.cm.Blues, fade=True, figsize=(12,8))
+            except Exception:
+                # Some joypy and matplotlib versions are incompatible; fall back to our own plot.
+                plt.close("all")
+                fig = None
+        if fig is None:
+            fig = ridgeline(df_cleaned, "month", "consumption_liters")
+        plt.xlabel("Consumption (Liters)")
+        st.pyplot(fig)
 
         # Violin plot by region
         st.subheader("🐟 Distribution by Region")
@@ -109,20 +150,20 @@ if uploaded_file is not None:
         # Box plot by region
         st.subheader("📦 Consumption in Litres by Region")
         fig, ax = plt.subplots(figsize=(10,6))
-        sns.boxplot(x='region', y='consumption_liters', data=df_cleaned, ax=ax, palette="ocean")
+        sns.boxplot(x='region', y='consumption_liters', hue='region', data=df_cleaned, ax=ax, palette="ocean", legend=False)
         plt.xticks(rotation=45)
         st.pyplot(fig)
-        st.markdown('</div>', unsafe_allow_html=True)
 
         #--------- REGRESSION / PREDICTION SECTION ----------#
-        st.markdown('<div class="block-container">', unsafe_allow_html=True)
         st.header("🤖 Regression & Prediction")
         df_model = df_cleaned.copy()
         # Date feature
-        df_model['date_ordinal'] = df_model['date'].map(pd.Timestamp.toordinal)
+        if has_date:
+            df_model['date_ordinal'] = df_model['date'].map(pd.Timestamp.toordinal)
         # One-hot encode region
         df_model = pd.get_dummies(df_model, columns=['region'], drop_first=True)
-        X = df_model.drop(columns=['date', 'consumption_liters'])
+        # Keep numeric features only, so stray text columns cannot break the model
+        X = df_model.drop(columns=['date', 'consumption_liters'], errors='ignore').select_dtypes(include=[np.number, bool])
         y = df_model['consumption_liters']
         X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
         lr_model = LinearRegression()
@@ -139,7 +180,6 @@ if uploaded_file is not None:
         plt.ylabel('Predicted Consumption (Liters)')
         plt.title('Actual vs Predicted Consumption')
         st.pyplot(fig5)
-        st.markdown('</div>', unsafe_allow_html=True)
 
         # #-------- CONTINUOUS ANOMALY MONITORING ----------#
         # st.markdown('<div class="block-container">', unsafe_allow_html=True)
@@ -198,7 +238,6 @@ if uploaded_file is not None:
         #     """)
         # st.markdown('</div>', unsafe_allow_html=True)
         # --- LIVE "NEW DATA" PREDICTION FORM ---
-        st.markdown('<div class="block-container">', unsafe_allow_html=True)
         st.header("💧 Live Water Consumption Prediction")
         
         with st.form("live_predict"):
@@ -215,6 +254,7 @@ if uploaded_file is not None:
                 # Add your other fields here
             }])
             input_df['date'] = pd.to_datetime(input_df['date'])
+            input_df['month'] = input_df['date'].dt.month
             input_df['date_ordinal'] = input_df['date'].map(pd.Timestamp.toordinal)
             input_df = pd.get_dummies(input_df, columns=['region'])
             # Ensure all train columns are present
@@ -224,9 +264,8 @@ if uploaded_file is not None:
             input_df = input_df[X.columns]  # correct order
             y_pred_live = lr_model.predict(input_df)[0]
             st.success(f"Predicted water consumption: {y_pred_live:.2f} liters")
-        st.markdown('</div>', unsafe_allow_html=True)
 
 
 else:
-    st.info("Please upload your water consumption data (CSV) to get started 💧")
+    st.info("Please upload your water consumption data (CSV), or tick 'Use sample data', to get started 💧")
 
